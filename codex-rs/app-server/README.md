@@ -800,6 +800,58 @@ Use `thread/goal/clear` to remove the current goal.
 { "method": "thread/goal/cleared", "params": { "threadId": "thr_123" } }
 ```
 
+Experimental: use `thread/goal/continuation/set` to replace the default idle continuation with a timer-owned continuation. While a timer trigger is installed, an active goal does not start automatic idle turns. A recurring scheduler can start one explicit turn per run and leave the timer trigger installed. A one-shot scheduler should start its explicit turn first, then restore `onIdle` while that turn is active so normal goal continuation resumes after the scheduled turn.
+
+Read the continuation first and retain its opaque `goalVersion`. Every update must include that version, so a delayed automation operation cannot affect a replacement goal.
+
+```json
+{ "method": "thread/goal/continuation/get", "id": 30, "params": {
+    "threadId": "thr_123"
+} }
+{ "id": 30, "result": {
+    "goalVersion": "goal-version-123",
+    "trigger": { "kind": "onIdle" }
+} }
+```
+
+```json
+{ "method": "thread/goal/continuation/set", "id": 31, "params": {
+    "threadId": "thr_123",
+    "goalVersion": "goal-version-123",
+    "trigger": {
+        "kind": "timer",
+        "automationId": "automation_123",
+        "generation": 4,
+        "nextRunAt": 1776276000
+    }
+} }
+{ "id": 31, "result": {
+    "goalVersion": "goal-version-123",
+    "trigger": {
+        "kind": "timer",
+        "automationId": "automation_123",
+        "generation": 4,
+        "nextRunAt": 1776276000
+    }
+} }
+```
+
+Restore idle continuation with the current goal version, timer owner, and generation. These compare-and-set fields prevent a stale automation run from replacing or clearing newer continuation state.
+
+```json
+{ "method": "thread/goal/continuation/set", "id": 32, "params": {
+    "threadId": "thr_123",
+    "goalVersion": "goal-version-123",
+    "trigger": {
+        "kind": "onIdleIfTimer",
+        "automationId": "automation_123",
+        "generation": 4
+    }
+} }
+```
+
+Goals without a matching timer binding return `onIdle`. The scheduler owns automation creation and delivery: it should install the timer only after the schedule is durable, compensate if the continuation update fails, and use its normal dispatch claim or lease to ensure one scheduled turn per run.
+
 ### Example: Queue a follow-up user turn (experimental)
 
 Queued turns require `capabilities.experimentalApi = true`. Use `thread/queue/add` to persist a follow-up while a turn is running. Each thread can queue up to 100 messages, and the server starts the next queued turn when the thread becomes idle.

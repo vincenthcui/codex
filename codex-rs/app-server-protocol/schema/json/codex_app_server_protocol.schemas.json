@@ -20389,6 +20389,123 @@
         "title": "ThreadGoalClearedNotification",
         "type": "object"
       },
+      "ThreadGoalContinuationTrigger": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "onIdle"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "title": "OnIdleThreadGoalContinuationTrigger",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "automationId": {
+                "type": "string"
+              },
+              "generation": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "kind": {
+                "enum": [
+                  "timer"
+                ],
+                "type": "string"
+              },
+              "nextRunAt": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "automationId",
+              "generation",
+              "kind",
+              "nextRunAt"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ThreadGoalContinuationUpdate": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "onIdle"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "title": "OnIdleThreadGoalContinuationUpdate",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "automationId": {
+                "type": "string"
+              },
+              "generation": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "kind": {
+                "enum": [
+                  "onIdleIfTimer"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "automationId",
+              "generation",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "automationId": {
+                "type": "string"
+              },
+              "generation": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "kind": {
+                "enum": [
+                  "timer"
+                ],
+                "type": "string"
+              },
+              "nextRunAt": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "automationId",
+              "generation",
+              "kind",
+              "nextRunAt"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "ThreadGoalGetParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {

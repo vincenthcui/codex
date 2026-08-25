@@ -20,6 +20,25 @@ pub enum ThreadGoalStatus {
     Complete,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadGoalContinuationTrigger {
+    OnIdle,
+    Timer(ThreadGoalTimerContinuation),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadGoalContinuation {
+    pub goal_id: String,
+    pub trigger: ThreadGoalContinuationTrigger,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadGoalTimerContinuation {
+    pub automation_id: String,
+    pub generation: i64,
+    pub next_run_at: i64,
+}
+
 impl ThreadGoalStatus {
     pub fn as_str(self) -> &'static str {
         match self {

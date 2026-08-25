@@ -778,6 +778,83 @@ v2_enum_from_core! {
     }
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[ts(tag = "kind")]
+#[ts(export_to = "v2/")]
+pub enum ThreadGoalContinuationUpdate {
+    OnIdle,
+    OnIdleIfTimer {
+        #[serde(rename = "automationId")]
+        #[ts(rename = "automationId")]
+        automation_id: String,
+        #[ts(type = "number")]
+        generation: i64,
+    },
+    Timer {
+        #[serde(rename = "automationId")]
+        #[ts(rename = "automationId")]
+        automation_id: String,
+        #[ts(type = "number")]
+        generation: i64,
+        #[serde(rename = "nextRunAt")]
+        #[ts(rename = "nextRunAt")]
+        #[ts(type = "number")]
+        next_run_at: i64,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[ts(tag = "kind")]
+#[ts(export_to = "v2/")]
+pub enum ThreadGoalContinuationTrigger {
+    OnIdle,
+    Timer {
+        #[serde(rename = "automationId")]
+        #[ts(rename = "automationId")]
+        automation_id: String,
+        #[ts(type = "number")]
+        generation: i64,
+        #[serde(rename = "nextRunAt")]
+        #[ts(rename = "nextRunAt")]
+        #[ts(type = "number")]
+        next_run_at: i64,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadGoalContinuationSetParams {
+    pub thread_id: String,
+    pub goal_version: String,
+    pub trigger: ThreadGoalContinuationUpdate,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadGoalContinuationSetResponse {
+    pub goal_version: String,
+    pub trigger: ThreadGoalContinuationTrigger,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadGoalContinuationGetParams {
+    pub thread_id: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadGoalContinuationGetResponse {
+    pub goal_version: String,
+    pub trigger: ThreadGoalContinuationTrigger,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]

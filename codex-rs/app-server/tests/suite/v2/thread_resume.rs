@@ -45,6 +45,9 @@ use codex_app_server_protocol::ThreadActiveFlag;
 use codex_app_server_protocol::ThreadForkParams;
 use codex_app_server_protocol::ThreadForkResponse;
 use codex_app_server_protocol::ThreadGoalClearResponse;
+use codex_app_server_protocol::ThreadGoalContinuationGetResponse;
+use codex_app_server_protocol::ThreadGoalContinuationSetResponse;
+use codex_app_server_protocol::ThreadGoalContinuationTrigger;
 use codex_app_server_protocol::ThreadGoalGetParams;
 use codex_app_server_protocol::ThreadGoalGetResponse;
 use codex_app_server_protocol::ThreadGoalSetResponse;
@@ -2605,6 +2608,254 @@ async fn thread_resume_keeps_paused_goal_paused() -> Result<()> {
             .any(|method| method == "turn/started"),
         "paused goal should not continue after thread resume"
     );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn timer_goal_continuation_suppresses_idle_until_restored() -> Result<()> {
+    let server = create_mock_responses_server_sequence_unchecked(vec![
+        responses::sse(vec![
+            responses::ev_response_created("materialize-thread"),
+            responses::ev_completed("materialize-thread"),
+        ]),
+        responses::sse(vec![
+            responses::ev_response_created("timer-reminder-turn"),
+            responses::ev_completed("timer-reminder-turn"),
+        ]),
+        responses::sse(vec![
+            responses::ev_response_created("goal-continuation"),
+            responses::ev_completed("goal-continuation"),
+        ]),
+    ])
+    .await;
+    let codex_home = TempDir::new()?;
+    mock_responses_config(&server.uri()).write(codex_home.path())?;
+    let config_path = codex_home.path().join("config.toml");
+    let config = std::fs::read_to_string(&config_path)?;
+    std::fs::write(
+        &config_path,
+        config.replace("personality = true\n", "personality = true\ngoals = true\n"),
+    )?;
+
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .without_managed_config()
+        .build_initialized()
+        .await?;
+    let start_id = mcp
+        .send_thread_start_request_with_auto_env(ThreadStartParams {
+            model: Some("gpt-5.2-codex".to_string()),
+            ..Default::default()
+        })
+        .await?;
+    let ThreadStartResponse { thread, .. } =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(start_id)).await??;
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.start_turn_and_wait_for_completion(TurnStartParams {
+            thread_id: thread.id.clone(),
+            input: vec![UserInput::Text {
+                text: "materialize this thread".to_string(),
+                text_elements: Vec::new(),
+            }],
+            ..Default::default()
+        }),
+    )
+    .await??;
+    mcp.clear_message_buffer();
+
+    let goal_id = mcp
+        .send_raw_request(
+            "thread/goal/set",
+            Some(json!({
+                "threadId": thread.id,
+                "objective": "continue only after the timer reminder",
+                "status": "paused",
+            })),
+        )
+        .await?;
+    let _: ThreadGoalSetResponse =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(goal_id)).await??;
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_notification_message("thread/goal/updated"),
+    )
+    .await??;
+
+    let initial_get_id = mcp
+        .send_raw_request(
+            "thread/goal/continuation/get",
+            Some(json!({ "threadId": thread.id })),
+        )
+        .await?;
+    let initial: ThreadGoalContinuationGetResponse =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(initial_get_id)).await??;
+    assert_eq!(initial.trigger, ThreadGoalContinuationTrigger::OnIdle);
+    let goal_version = initial.goal_version;
+
+    let stale_timer_id = mcp
+        .send_raw_request(
+            "thread/goal/continuation/set",
+            Some(json!({
+                "threadId": thread.id,
+                "goalVersion": "stale-goal-version",
+                "trigger": {
+                    "kind": "timer",
+                    "automationId": "automation-1",
+                    "generation": 7,
+                    "nextRunAt": 1_800_000_000,
+                },
+            })),
+        )
+        .await?;
+    let stale_timer_error: JSONRPCError = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_error_message(RequestId::Integer(stale_timer_id)),
+    )
+    .await??;
+    assert!(
+        stale_timer_error
+            .error
+            .message
+            .contains("goal continuation version mismatch")
+    );
+
+    let timer_id = mcp
+        .send_raw_request(
+            "thread/goal/continuation/set",
+            Some(json!({
+                "threadId": thread.id,
+                "goalVersion": goal_version,
+                "trigger": {
+                    "kind": "timer",
+                    "automationId": "automation-1",
+                    "generation": 7,
+                    "nextRunAt": 1_800_000_000,
+                },
+            })),
+        )
+        .await?;
+    let timer: ThreadGoalContinuationSetResponse =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(timer_id)).await??;
+    assert_eq!(timer.goal_version, goal_version);
+    assert_eq!(
+        timer.trigger,
+        ThreadGoalContinuationTrigger::Timer {
+            automation_id: "automation-1".to_string(),
+            generation: 7,
+            next_run_at: 1_800_000_000,
+        }
+    );
+
+    let activate_id = mcp
+        .send_raw_request(
+            "thread/goal/set",
+            Some(json!({
+                "threadId": thread.id,
+                "status": "active",
+            })),
+        )
+        .await?;
+    let _: ThreadGoalSetResponse =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(activate_id)).await??;
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_notification_message("thread/goal/updated"),
+    )
+    .await??;
+
+    let get_id = mcp
+        .send_raw_request(
+            "thread/goal/continuation/get",
+            Some(json!({ "threadId": thread.id })),
+        )
+        .await?;
+    let get: ThreadGoalContinuationGetResponse =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(get_id)).await??;
+    assert_eq!(get.goal_version, goal_version);
+    assert_eq!(get.trigger, timer.trigger);
+    assert!(
+        !mcp.pending_notification_methods()
+            .iter()
+            .any(|method| method == "turn/started"),
+        "timer continuation should suppress automatic idle work"
+    );
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .expect("mock server should record requests")
+            .iter()
+            .filter(|request| request.url.path().ends_with("/responses"))
+            .count(),
+        1,
+        "timer continuation should not issue a model request before restoration"
+    );
+
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.start_turn_and_wait_for_completion(TurnStartParams {
+            thread_id: thread.id.clone(),
+            input: vec![UserInput::Text {
+                text: "timer reminder fired".to_string(),
+                text_elements: Vec::new(),
+            }],
+            ..Default::default()
+        }),
+    )
+    .await??;
+    mcp.clear_message_buffer();
+    let recurring_get_id = mcp
+        .send_raw_request(
+            "thread/goal/continuation/get",
+            Some(json!({ "threadId": thread.id })),
+        )
+        .await?;
+    let recurring_get: ThreadGoalContinuationGetResponse =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(recurring_get_id)).await??;
+    assert_eq!(recurring_get.goal_version, goal_version);
+    assert_eq!(recurring_get.trigger, timer.trigger);
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .expect("mock server should record requests")
+            .iter()
+            .filter(|request| request.url.path().ends_with("/responses"))
+            .count(),
+        2,
+        "one timer turn should run without starting an immediate follow-up"
+    );
+
+    let restore_id = mcp
+        .send_raw_request(
+            "thread/goal/continuation/set",
+            Some(json!({
+                "threadId": thread.id,
+                "goalVersion": goal_version,
+                "trigger": {
+                    "kind": "onIdleIfTimer",
+                    "automationId": "automation-1",
+                    "generation": 7,
+                },
+            })),
+        )
+        .await?;
+    let restored: ThreadGoalContinuationSetResponse =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(restore_id)).await??;
+    assert_eq!(restored.goal_version, goal_version);
+    assert_eq!(restored.trigger, ThreadGoalContinuationTrigger::OnIdle);
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_notification_message("turn/started"),
+    )
+    .await??;
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_notification_message("turn/completed"),
+    )
+    .await??;
 
     Ok(())
 }

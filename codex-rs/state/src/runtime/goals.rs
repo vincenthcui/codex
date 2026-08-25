@@ -153,6 +153,183 @@ SELECT EXISTS(
         Ok(())
     }
 
+    pub async fn get_thread_goal_continuation(
+        &self,
+        thread_id: ThreadId,
+    ) -> anyhow::Result<crate::ThreadGoalContinuation> {
+        let row = sqlx::query(
+            r#"
+SELECT
+    goal.goal_id,
+    timer.automation_id,
+    timer.generation,
+    timer.next_run_at
+FROM thread_goals AS goal
+LEFT JOIN thread_goal_timer_continuations AS timer
+  ON timer.thread_id = goal.thread_id
+ AND timer.goal_id = goal.goal_id
+WHERE goal.thread_id = ?
+            "#,
+        )
+        .bind(thread_id.to_string())
+        .fetch_optional(self.pool.as_ref())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("thread has no goal"))?;
+        let automation_id: Option<String> = row.try_get("automation_id")?;
+        let trigger = match automation_id {
+            Some(automation_id) => {
+                crate::ThreadGoalContinuationTrigger::Timer(crate::ThreadGoalTimerContinuation {
+                    automation_id,
+                    generation: row.try_get("generation")?,
+                    next_run_at: row.try_get("next_run_at")?,
+                })
+            }
+            None => crate::ThreadGoalContinuationTrigger::OnIdle,
+        };
+
+        Ok(crate::ThreadGoalContinuation {
+            goal_id: row.try_get("goal_id")?,
+            trigger,
+        })
+    }
+
+    pub async fn get_thread_goal_continuation_trigger(
+        &self,
+        thread_id: ThreadId,
+    ) -> anyhow::Result<crate::ThreadGoalContinuationTrigger> {
+        self.get_thread_goal_continuation(thread_id)
+            .await
+            .map(|continuation| continuation.trigger)
+    }
+
+    pub async fn set_thread_goal_timer_continuation(
+        &self,
+        thread_id: ThreadId,
+        expected_goal_id: &str,
+        timer: crate::ThreadGoalTimerContinuation,
+    ) -> anyhow::Result<crate::ThreadGoalContinuation> {
+        if timer.automation_id.trim().is_empty() {
+            anyhow::bail!("goal timer continuation automation id must not be empty");
+        }
+        if timer.generation < 0 {
+            anyhow::bail!("goal timer continuation generation must not be negative");
+        }
+
+        let current = self.get_thread_goal_continuation(thread_id).await?;
+        if current.goal_id != expected_goal_id {
+            anyhow::bail!("goal continuation version mismatch");
+        }
+        if let crate::ThreadGoalContinuationTrigger::Timer(existing) = current.trigger {
+            if existing.automation_id != timer.automation_id {
+                anyhow::bail!(
+                    "goal continuation is already owned by automation `{}`",
+                    existing.automation_id
+                );
+            }
+            if timer.generation < existing.generation {
+                anyhow::bail!(
+                    "goal timer continuation generation {} is older than current generation {}",
+                    timer.generation,
+                    existing.generation
+                );
+            }
+        }
+
+        let result = sqlx::query(
+            r#"
+INSERT INTO thread_goal_timer_continuations (
+    thread_id,
+    goal_id,
+    automation_id,
+    generation,
+    next_run_at
+)
+SELECT
+    thread_id,
+    goal_id,
+    ?,
+    ?,
+    ?
+FROM thread_goals
+WHERE thread_id = ?
+  AND goal_id = ?
+ON CONFLICT(thread_id) DO UPDATE SET
+    goal_id = excluded.goal_id,
+    automation_id = excluded.automation_id,
+    generation = excluded.generation,
+    next_run_at = excluded.next_run_at
+WHERE thread_goal_timer_continuations.goal_id != excluded.goal_id
+   OR (
+       thread_goal_timer_continuations.automation_id = excluded.automation_id
+       AND thread_goal_timer_continuations.generation <= excluded.generation
+   )
+            "#,
+        )
+        .bind(timer.automation_id)
+        .bind(timer.generation)
+        .bind(timer.next_run_at)
+        .bind(thread_id.to_string())
+        .bind(expected_goal_id)
+        .execute(self.pool.as_ref())
+        .await?;
+        if result.rows_affected() == 0 {
+            anyhow::bail!(
+                "cannot set goal timer continuation because the goal is missing or the timer owner changed concurrently"
+            );
+        }
+
+        let continuation = self.get_thread_goal_continuation(thread_id).await?;
+        if continuation.goal_id != expected_goal_id {
+            anyhow::bail!("goal continuation version mismatch");
+        }
+        Ok(continuation)
+    }
+
+    pub async fn clear_thread_goal_timer_continuation(
+        &self,
+        thread_id: ThreadId,
+        expected_goal_id: &str,
+        expected_timer: Option<(&str, i64)>,
+    ) -> anyhow::Result<crate::ThreadGoalContinuation> {
+        let current = self.get_thread_goal_continuation(thread_id).await?;
+        if current.goal_id != expected_goal_id {
+            anyhow::bail!("goal continuation version mismatch");
+        }
+        if let Some((expected_automation_id, expected_generation)) = expected_timer {
+            let result = sqlx::query(
+                r#"
+DELETE FROM thread_goal_timer_continuations
+WHERE thread_id = ?
+  AND automation_id = ?
+  AND generation = ?
+  AND goal_id = ?
+                "#,
+            )
+            .bind(thread_id.to_string())
+            .bind(expected_automation_id)
+            .bind(expected_generation)
+            .bind(expected_goal_id)
+            .execute(self.pool.as_ref())
+            .await?;
+            if result.rows_affected() == 0 {
+                anyhow::bail!("goal timer continuation mismatch: no matching timer is installed");
+            }
+        } else {
+            sqlx::query(
+                "DELETE FROM thread_goal_timer_continuations WHERE thread_id = ? AND goal_id = ?",
+            )
+            .bind(thread_id.to_string())
+            .bind(expected_goal_id)
+            .execute(self.pool.as_ref())
+            .await?;
+        }
+        let continuation = self.get_thread_goal_continuation(thread_id).await?;
+        if continuation.goal_id != expected_goal_id {
+            anyhow::bail!("goal continuation version mismatch");
+        }
+        Ok(continuation)
+    }
+
     pub async fn replace_thread_goal(
         &self,
         thread_id: ThreadId,
@@ -751,6 +928,166 @@ mod tests {
                 .delete_thread_goal(thread_id)
                 .await
                 .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn timer_continuation_replaces_idle_and_is_goal_scoped() {
+        let runtime = test_runtime().await;
+        let thread_id = test_thread_id();
+        upsert_test_thread(&runtime, thread_id).await;
+        let store = runtime.thread_goals();
+        let first_goal = store
+            .replace_thread_goal(
+                thread_id,
+                "wait for the scheduled check",
+                crate::ThreadGoalStatus::Active,
+                /*token_budget*/ None,
+            )
+            .await
+            .expect("goal replacement should succeed");
+        let timer = crate::ThreadGoalTimerContinuation {
+            automation_id: "automation-1".to_string(),
+            generation: 2,
+            next_run_at: 1_800_000_000,
+        };
+
+        assert_eq!(
+            crate::ThreadGoalContinuationTrigger::OnIdle,
+            store
+                .get_thread_goal_continuation_trigger(thread_id)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            crate::ThreadGoalContinuationTrigger::Timer(timer.clone()),
+            store
+                .set_thread_goal_timer_continuation(
+                    thread_id,
+                    first_goal.goal_id.as_str(),
+                    timer.clone(),
+                )
+                .await
+                .unwrap()
+                .trigger
+        );
+        let different_owner = store
+            .set_thread_goal_timer_continuation(
+                thread_id,
+                first_goal.goal_id.as_str(),
+                crate::ThreadGoalTimerContinuation {
+                    automation_id: "automation-2".to_string(),
+                    generation: 3,
+                    next_run_at: 1_800_000_100,
+                },
+            )
+            .await
+            .expect_err("a different automation must not replace the timer");
+        assert!(
+            different_owner
+                .to_string()
+                .contains("already owned by automation `automation-1`")
+        );
+        let stale_generation = store
+            .set_thread_goal_timer_continuation(
+                thread_id,
+                first_goal.goal_id.as_str(),
+                crate::ThreadGoalTimerContinuation {
+                    generation: 1,
+                    ..timer.clone()
+                },
+            )
+            .await
+            .expect_err("an older generation must not replace the timer");
+        assert!(
+            stale_generation
+                .to_string()
+                .contains("older than current generation 2")
+        );
+        let mismatched_clear = store
+            .clear_thread_goal_timer_continuation(
+                thread_id,
+                first_goal.goal_id.as_str(),
+                Some(("automation-1", 1)),
+            )
+            .await
+            .expect_err("a stale timer run must not restore idle continuation");
+        assert!(
+            mismatched_clear
+                .to_string()
+                .contains("continuation mismatch")
+        );
+        assert_eq!(
+            crate::ThreadGoalContinuationTrigger::OnIdle,
+            store
+                .clear_thread_goal_timer_continuation(
+                    thread_id,
+                    first_goal.goal_id.as_str(),
+                    Some((timer.automation_id.as_str(), timer.generation)),
+                )
+                .await
+                .unwrap()
+                .trigger
+        );
+
+        store
+            .set_thread_goal_timer_continuation(
+                thread_id,
+                first_goal.goal_id.as_str(),
+                timer.clone(),
+            )
+            .await
+            .unwrap();
+        let replacement = store
+            .replace_thread_goal(
+                thread_id,
+                "a replacement goal",
+                crate::ThreadGoalStatus::Active,
+                /*token_budget*/ None,
+            )
+            .await
+            .expect("replacement goal should succeed");
+        assert_ne!(first_goal.goal_id, replacement.goal_id);
+        assert_eq!(
+            crate::ThreadGoalContinuationTrigger::OnIdle,
+            store
+                .get_thread_goal_continuation_trigger(thread_id)
+                .await
+                .unwrap()
+        );
+        let stale_goal_set = store
+            .set_thread_goal_timer_continuation(
+                thread_id,
+                first_goal.goal_id.as_str(),
+                timer.clone(),
+            )
+            .await
+            .expect_err("an old goal timer must not bind to the replacement goal");
+        assert!(
+            stale_goal_set
+                .to_string()
+                .contains("goal continuation version mismatch")
+        );
+        let stale_goal_clear = store
+            .clear_thread_goal_timer_continuation(
+                thread_id,
+                first_goal.goal_id.as_str(),
+                Some((timer.automation_id.as_str(), timer.generation)),
+            )
+            .await
+            .expect_err("an old goal timer must not affect the replacement goal");
+        assert!(
+            stale_goal_clear
+                .to_string()
+                .contains("goal continuation version mismatch")
+        );
+        assert_eq!(
+            crate::ThreadGoalContinuationTrigger::Timer(timer.clone()),
+            store
+                .set_thread_goal_timer_continuation(thread_id, replacement.goal_id.as_str(), timer,)
+                .await
+                .unwrap()
+                .trigger
         );
     }
 

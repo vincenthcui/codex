@@ -469,6 +469,8 @@ export type { ThreadGoal } from "./ThreadGoal";
 export type { ThreadGoalClearParams } from "./ThreadGoalClearParams";
 export type { ThreadGoalClearResponse } from "./ThreadGoalClearResponse";
 export type { ThreadGoalClearedNotification } from "./ThreadGoalClearedNotification";
+export type { ThreadGoalContinuationTrigger } from "./ThreadGoalContinuationTrigger";
+export type { ThreadGoalContinuationUpdate } from "./ThreadGoalContinuationUpdate";
 export type { ThreadGoalGetParams } from "./ThreadGoalGetParams";
 export type { ThreadGoalGetResponse } from "./ThreadGoalGetResponse";
 export type { ThreadGoalSetParams } from "./ThreadGoalSetParams";
