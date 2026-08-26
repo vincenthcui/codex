@@ -127,6 +127,12 @@ impl GoalRuntimeHandle {
         Arc::clone(&self.inner.accounting_state)
     }
 
+    pub(crate) fn suspend_idle_accounting_for_timer(&self) {
+        if self.inner.accounting_state.current_turn_id().is_none() {
+            self.inner.accounting_state.clear_active_goal();
+        }
+    }
+
     pub(crate) async fn goal_state_permit(&self) -> Result<SemaphorePermit<'_>, String> {
         self.inner
             .goal_state_lock
@@ -401,6 +407,18 @@ impl GoalRuntimeHandle {
             return Ok(());
         };
         if goal.status != codex_state::ThreadGoalStatus::Active {
+            self.inner.accounting_state.clear_active_goal();
+            return Ok(());
+        }
+        if matches!(
+            self.inner
+                .state_dbs
+                .thread_goals()
+                .get_thread_goal_continuation_trigger(self.thread_id())
+                .await
+                .map_err(|err| err.to_string())?,
+            codex_state::ThreadGoalContinuationTrigger::Timer(_)
+        ) {
             self.inner.accounting_state.clear_active_goal();
             return Ok(());
         }

@@ -2,6 +2,7 @@ use super::thread_input::DIRECT_INPUT_TO_MULTI_AGENT_V2_SUBAGENT_ERROR;
 use super::thread_input::can_accept_direct_input;
 use super::thread_input::ensure_direct_input_allowed;
 use super::*;
+use codex_goal_extension::GoalContinuationUpdate;
 use codex_goal_extension::GoalObjectiveUpdate;
 use codex_goal_extension::GoalService;
 use codex_goal_extension::GoalServiceError;
@@ -74,6 +75,24 @@ impl ThreadGoalRequestProcessor {
         self.thread_goal_clear_inner(request_id, params)
             .await
             .map(|()| None)
+    }
+
+    pub(crate) async fn thread_goal_continuation_set(
+        &self,
+        params: ThreadGoalContinuationSetParams,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        self.thread_goal_continuation_set_inner(params)
+            .await
+            .map(|response| Some(response.into()))
+    }
+
+    pub(crate) async fn thread_goal_continuation_get(
+        &self,
+        params: ThreadGoalContinuationGetParams,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        self.thread_goal_continuation_get_inner(params)
+            .await
+            .map(|response| Some(response.into()))
     }
 
     pub(crate) async fn emit_resume_goal_snapshot(&self, thread_id: ThreadId) {
@@ -239,6 +258,75 @@ impl ThreadGoalRequestProcessor {
             .map_err(goal_service_error)?
             .map(ThreadGoal::from);
         Ok(ThreadGoalGetResponse { goal })
+    }
+
+    async fn thread_goal_continuation_set_inner(
+        &self,
+        params: ThreadGoalContinuationSetParams,
+    ) -> Result<ThreadGoalContinuationSetResponse, JSONRPCErrorError> {
+        if !self.config.features.enabled(Feature::Goals) {
+            return Err(invalid_request("goals feature is disabled"));
+        }
+
+        let thread_id = parse_thread_id_for_request(params.thread_id.as_str())?;
+        let state_db = self
+            .state_db_for_materialized_thread(thread_id, GoalAccess::Mutate)
+            .await?;
+        let goal_version = params.goal_version;
+        let update = match params.trigger {
+            ThreadGoalContinuationUpdate::OnIdle => GoalContinuationUpdate::OnIdle {
+                expected_automation_id: None,
+                expected_generation: None,
+            },
+            ThreadGoalContinuationUpdate::OnIdleIfTimer {
+                automation_id,
+                generation,
+            } => GoalContinuationUpdate::OnIdle {
+                expected_automation_id: Some(automation_id),
+                expected_generation: Some(generation),
+            },
+            ThreadGoalContinuationUpdate::Timer {
+                automation_id,
+                generation,
+                next_run_at,
+            } => GoalContinuationUpdate::Timer(codex_state::ThreadGoalTimerContinuation {
+                automation_id,
+                generation,
+                next_run_at,
+            }),
+        };
+        let continuation = self
+            .goal_service
+            .set_thread_goal_continuation(&state_db, thread_id, goal_version.as_str(), update)
+            .await
+            .map_err(goal_service_error)?;
+        Ok(ThreadGoalContinuationSetResponse {
+            goal_version: continuation.goal_id,
+            trigger: protocol_continuation_from_state(continuation.trigger),
+        })
+    }
+
+    async fn thread_goal_continuation_get_inner(
+        &self,
+        params: ThreadGoalContinuationGetParams,
+    ) -> Result<ThreadGoalContinuationGetResponse, JSONRPCErrorError> {
+        if !self.config.features.enabled(Feature::Goals) {
+            return Err(invalid_request("goals feature is disabled"));
+        }
+
+        let thread_id = parse_thread_id_for_request(params.thread_id.as_str())?;
+        let state_db = self
+            .state_db_for_materialized_thread(thread_id, GoalAccess::Read)
+            .await?;
+        let continuation = self
+            .goal_service
+            .get_thread_goal_continuation(&state_db, thread_id)
+            .await
+            .map_err(goal_service_error)?;
+        Ok(ThreadGoalContinuationGetResponse {
+            goal_version: continuation.goal_id,
+            trigger: protocol_continuation_from_state(continuation.trigger),
+        })
     }
 
     async fn thread_goal_clear_inner(
@@ -507,6 +595,21 @@ fn api_thread_goal_status_from_state(status: codex_state::ThreadGoalStatus) -> T
         codex_state::ThreadGoalStatus::UsageLimited => ThreadGoalStatus::UsageLimited,
         codex_state::ThreadGoalStatus::BudgetLimited => ThreadGoalStatus::BudgetLimited,
         codex_state::ThreadGoalStatus::Complete => ThreadGoalStatus::Complete,
+    }
+}
+
+fn protocol_continuation_from_state(
+    trigger: codex_state::ThreadGoalContinuationTrigger,
+) -> ThreadGoalContinuationTrigger {
+    match trigger {
+        codex_state::ThreadGoalContinuationTrigger::OnIdle => ThreadGoalContinuationTrigger::OnIdle,
+        codex_state::ThreadGoalContinuationTrigger::Timer(timer) => {
+            ThreadGoalContinuationTrigger::Timer {
+                automation_id: timer.automation_id,
+                generation: timer.generation,
+                next_run_at: timer.next_run_at,
+            }
+        }
     }
 }
 

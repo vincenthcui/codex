@@ -1196,6 +1196,16 @@ impl MessageProcessor {
                     .thread_goal_clear(request_id.clone(), params)
                     .await
             }
+            ClientRequest::ThreadGoalContinuationSet { params, .. } => {
+                self.thread_goal_processor
+                    .thread_goal_continuation_set(params)
+                    .await
+            }
+            ClientRequest::ThreadGoalContinuationGet { params, .. } => {
+                self.thread_goal_processor
+                    .thread_goal_continuation_get(params)
+                    .await
+            }
             ClientRequest::ThreadQueueAdd { params, .. } => self
                 .thread_queue_processor
                 .add(params)

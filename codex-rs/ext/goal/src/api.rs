@@ -48,6 +48,15 @@ pub enum GoalTokenBudgetUpdate {
     Set(Option<i64>),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GoalContinuationUpdate {
+    OnIdle {
+        expected_automation_id: Option<String>,
+        expected_generation: Option<i64>,
+    },
+    Timer(codex_state::ThreadGoalTimerContinuation),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct GoalSetRequest<'a> {
     pub thread_id: ThreadId,
@@ -139,6 +148,101 @@ impl GoalService {
             .await
             .map(|goal| goal.map(protocol_goal_from_state))
             .map_err(|err| GoalServiceError::Internal(format!("failed to read thread goal: {err}")))
+    }
+
+    pub async fn get_thread_goal_continuation(
+        &self,
+        state_db: &codex_state::StateRuntime,
+        thread_id: ThreadId,
+    ) -> Result<codex_state::ThreadGoalContinuation, GoalServiceError> {
+        state_db
+            .thread_goals()
+            .get_thread_goal_continuation(thread_id)
+            .await
+            .map_err(|err| {
+                GoalServiceError::Internal(format!(
+                    "failed to read thread goal continuation trigger: {err}"
+                ))
+            })
+    }
+
+    pub async fn set_thread_goal_continuation(
+        &self,
+        state_db: &codex_state::StateRuntime,
+        thread_id: ThreadId,
+        expected_goal_id: &str,
+        update: GoalContinuationUpdate,
+    ) -> Result<codex_state::ThreadGoalContinuation, GoalServiceError> {
+        let runtime = self.runtime_for_thread(thread_id);
+        let goal_state_permit = match runtime.as_ref() {
+            Some(runtime) => Some(
+                runtime
+                    .goal_state_permit()
+                    .await
+                    .map_err(GoalServiceError::Internal)?,
+            ),
+            None => None,
+        };
+
+        let trigger = match update {
+            GoalContinuationUpdate::OnIdle {
+                expected_automation_id,
+                expected_generation,
+            } => {
+                let expected_timer = match (expected_automation_id.as_deref(), expected_generation)
+                {
+                    (Some(automation_id), Some(generation)) => Some((automation_id, generation)),
+                    (None, None) => None,
+                    (Some(_), None) | (None, Some(_)) => {
+                        return Err(GoalServiceError::InvalidRequest(
+                            "expected automation id and generation must be provided together"
+                                .to_string(),
+                        ));
+                    }
+                };
+                state_db
+                    .thread_goals()
+                    .clear_thread_goal_timer_continuation(
+                        thread_id,
+                        expected_goal_id,
+                        expected_timer,
+                    )
+                    .await
+            }
+            GoalContinuationUpdate::Timer(timer) => {
+                let trigger = state_db
+                    .thread_goals()
+                    .set_thread_goal_timer_continuation(thread_id, expected_goal_id, timer)
+                    .await;
+                if trigger.is_ok()
+                    && let Some(runtime) = runtime.as_ref()
+                {
+                    runtime.suspend_idle_accounting_for_timer();
+                }
+                trigger
+            }
+        }
+        .map_err(|err| {
+            GoalServiceError::InvalidRequest(format!(
+                "failed to update thread goal continuation trigger: {err}"
+            ))
+        })?;
+
+        drop(goal_state_permit);
+        if matches!(
+            trigger.trigger,
+            codex_state::ThreadGoalContinuationTrigger::OnIdle
+        ) && let Some(runtime) = runtime
+        {
+            if let Err(err) = runtime.restore_after_resume().await {
+                tracing::warn!("failed to restore goal accounting for idle continuation: {err}");
+            } else if let Err(err) = runtime.continue_if_idle().await {
+                tracing::warn!(
+                    "failed to continue active goal after restoring idle continuation: {err}"
+                );
+            }
+        }
+        Ok(trigger)
     }
 
     pub async fn set_thread_goal(

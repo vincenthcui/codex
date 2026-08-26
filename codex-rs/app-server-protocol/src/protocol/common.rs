@@ -583,6 +583,18 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::ThreadGoalClearResponse,
     },
+    #[experimental("thread/goal/continuation/set")]
+    ThreadGoalContinuationSet => "thread/goal/continuation/set" {
+        params: v2::ThreadGoalContinuationSetParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::ThreadGoalContinuationSetResponse,
+    },
+    #[experimental("thread/goal/continuation/get")]
+    ThreadGoalContinuationGet => "thread/goal/continuation/get" {
+        params: v2::ThreadGoalContinuationGetParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::ThreadGoalContinuationGetResponse,
+    },
     #[experimental("thread/queue/add")]
     ThreadQueueAdd => "thread/queue/add" {
         params: v2::ThreadQueueAddParams,
